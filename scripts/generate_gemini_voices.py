@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Gemini TTS (gemini-2.5-flash-preview-tts / Kore) 묶음 생성 + 무음 자동 분할 스크립트
+- 무료 API 호출 한도를 아끼기 위해 여러 항목을 한 번에 생성한 뒤 무음 구간으로 정확히 분할합니다.
+- 이미 Gemini로 생성한 파일은 scripts/.gemini_voice_done.json 에 기록하여,
+  한도에 걸려 중단되어도 다음 날 실행하면 남은 항목부터 자동으로 이어서 생성합니다.
+"""
+
+import os
+import sys
+import json
+import time
+import array
+import argparse
+import lameenc
+from google import genai
+from google.genai import types
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_JS = os.path.join(BASE_DIR, "data", "teenieping-data.js")
+AUDIO_DIR = os.path.join(BASE_DIR, "audio")
+MANIFEST_PATH = os.path.join(BASE_DIR, "scripts", ".gemini_voice_done.json")
+
+MODEL = "gemini-2.5-flash-preview-tts"
+VOICE = "Kore"
+SAMPLE_RATE = 24000
+
+JAMO_NAMES = {
+    "ㄱ": "기역", "ㄲ": "쌍기역", "ㄴ": "니은", "ㄷ": "디귿", "ㄸ": "쌍디귿", "ㄹ": "리을",
+    "ㅁ": "미음", "ㅂ": "비읍", "ㅃ": "쌍비읍", "ㅅ": "시옷", "ㅆ": "쌍시옷", "ㅇ": "이응",
+    "ㅈ": "지읒", "ㅉ": "쌍지읒", "ㅊ": "치읓", "ㅋ": "키읔", "ㅌ": "티읕", "ㅍ": "피읖", "ㅎ": "히읗",
+    "ㅏ": "아", "ㅐ": "애", "ㅑ": "야", "ㅒ": "얘", "ㅓ": "어", "ㅔ": "에", "ㅕ": "여", "ㅖ": "예",
+    "ㅗ": "오", "ㅘ": "와", "ㅙ": "왜", "ㅚ": "외", "ㅛ": "요", "ㅜ": "우", "ㅝ": "워", "ㅞ": "웨",
+    "ㅟ": "위", "ㅠ": "유", "ㅡ": "으", "ㅢ": "의", "ㅣ": "이",
+}
+
+
+def load_api_key() -> str:
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        env_path = os.path.join(BASE_DIR, ".env")
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip().startswith("GEMINI_API_KEY="):
+                        key = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        break
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY 환경변수가 설정되어 있지 않습니다.")
+    return key
+
+
+def load_teenieping_data() -> list:
+    with open(DATA_JS, "r", encoding="utf-8") as f:
+        text = f.read()
+    start, end = text.index("["), text.rindex("]")
+    return json.loads(text[start:end + 1])
+
+
+def load_manifest() -> set:
+    if os.path.exists(MANIFEST_PATH):
+        try:
+            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            pass
+    return set()
+
+
+def save_manifest(done: set):
+    os.makedirs(os.path.dirname(MANIFEST_PATH), exist_ok=True)
+    with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
+        json.dump(sorted(done), f, ensure_ascii=False, indent=2)
+
+
+def encode_mp3(pcm_bytes: bytes, out_path: str):
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    enc = lameenc.Encoder()
+    enc.set_bit_rate(64)
+    enc.set_in_sample_rate(SAMPLE_RATE)
+    enc.set_channels(1)
+    enc.set_quality(2)
+    mp3_data = enc.encode(pcm_bytes) + enc.flush()
+    with open(out_path, "wb") as f:
+        f.write(mp3_data)
+
+
+def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 320, pad_ms: int = 70):
+    """
+    24kHz 16-bit mono PCM에서 무음 구간을 분석해 정확히 n개의 구간으로 분할합니다.
+    - 먼저 발화 구간(island)을 찾고, 120ms 이하 미세 끊김을 합칩니다.
+    - 구간 수가 n보다 많으면, 구간 사이 무음이 가장 짧은 인접 쌍부터 합쳐 정확히 n개로 맞춥니다.
+    - 최종 남은 구간 사이 최소 무음이 min_inter_gap_ms 미만이면 신뢰도 부족으로 None 반환.
+    """
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes)
+    total = len(samples)
+    if total == 0:
+        return None
+
+    # 10ms 프레임 단위로 RMS(평균 절대 진폭) 계산
+    frame_len = SAMPLE_RATE // 100  # 240 samples = 10ms
+    num_frames = total // frame_len
+    energies = []
+    for i in range(num_frames):
+        s = i * frame_len
+        chunk = samples[s:s + frame_len]
+        energies.append(sum(abs(x) for x in chunk) / frame_len)
+
+    peak = max(energies) if energies else 0
+    if peak < 200:
+        return None
+
+    # 노이즈 플로어 대비 발화 임계값 (너무 크지도 작지도 않게)
+    thresh = max(180.0, peak * 0.035)
+    active = [e > thresh for e in energies]
+
+    # 연속된 발화 프레임 묶기
+    islands = []
+    i = 0
+    while i < num_frames:
+        if active[i]:
+            start = i
+            while i < num_frames and active[i]:
+                i += 1
+            # 30ms 미만 잡음(클릭 등) 제거
+            if i - start >= 3:
+                islands.append([start, i])
+        else:
+            i += 1
+
+    if len(islands) < n:
+        return None
+
+    # 120ms(12프레임) 이하 짧은 숨쉼/자음 끊김은 먼저 병합
+    merged = [islands[0]]
+    for seg in islands[1:]:
+        if seg[0] - merged[-1][1] <= 12:
+            merged[-1][1] = seg[1]
+        else:
+            merged.append(seg)
+    islands = merged
+
+    if len(islands) < n:
+        return None
+
+    # 구간이 n보다 많으면, 사이 무음 간격이 가장 짧은 쌍부터 합쳐서 정확히 n개로 맞춤
+    while len(islands) > n:
+        min_gap = 10**9
+        min_idx = 0
+        for idx in range(len(islands) - 1):
+            gap = islands[idx + 1][0] - islands[idx][1]
+            if gap < min_gap:
+                min_gap = gap
+                min_idx = idx
+        islands[min_idx][1] = islands[min_idx + 1][1]
+        del islands[min_idx + 1]
+
+    # 검증: 최종 n개 구간 사이의 최소 무음이 충분한지, 각 구간 길이가 정상인지 확인
+    min_gap_frames = min_inter_gap_ms // 10
+    for idx in range(len(islands) - 1):
+        gap = islands[idx + 1][0] - islands[idx][1]
+        if gap < min_gap_frames:
+            return None
+
+    for seg in islands:
+        dur_ms = (seg[1] - seg[0]) * 10
+        if dur_ms < 120:
+            return None
+
+    # 앞뒤 여백(pad_ms)을 자연스럽게 포함하되 이웃 구간과 겹치지 않도록 자름
+    pad_frames = pad_ms // 10
+    clips = []
+    for idx, (st, ed) in enumerate(islands):
+        left_bound = 0 if idx == 0 else (islands[idx - 1][1] + st) // 2
+        right_bound = num_frames if idx == len(islands) - 1 else (ed + islands[idx + 1][0]) // 2
+        s_frame = max(left_bound, st - pad_frames)
+        e_frame = min(right_bound, ed + pad_frames)
+        start_byte = s_frame * frame_len * 2
+        end_byte = e_frame * frame_len * 2
+        clips.append(pcm_bytes[start_byte:end_byte])
+
+    return clips
+
+
+def build_all_tasks():
+    """우선순위 순으로 생성할 음성 목록을 반환합니다: [(category, rel_path, spoken_text), ...]"""
+    data = load_teenieping_data()
+    names = sorted({d["name"] for d in data})
+    chars = sorted({ch for n in names for ch in n if ch.strip()})
+
+    tasks = []
+
+    # 1. 공통 축하/안내 멘트 (가장 먼저 업그레이드)
+    tasks.append(("common", "common/catch.mp3", "와! 한 번에 맞혔어요! 티니핑 캐치!"))
+    tasks.append(("common", "common/almost.mp3", "잘했어요! 다음엔 한 번에 캐치해 보자!"))
+    tasks.append(("common", "common/finish.mp3", "우와! 문제를 모두 풀었어요! 정말 잘했어요, 츄!"))
+    tasks.append(("common", "common/tts_on.mp3", "하츄핑 목소리가 켜졌어요, 츄!"))
+
+    # 2. 자모 40개 (2단계에서 매우 자주 재생)
+    for jamo, spoken in JAMO_NAMES.items():
+        tasks.append(("jamo", f"jamo/{jamo}.mp3", spoken))
+
+    # 3. 캐릭터 이름 154개 (1단계·도감·결과 화면)
+    for name in names:
+        tasks.append(("names", f"names/{name}.mp3", name))
+
+    # 4. 낱글자 음절 186개 (2단계 글자 완성 시)
+    for ch in chars:
+        tasks.append(("chars", f"chars/{ch}.mp3", ch))
+
+    # 5. 정답 축하 154개
+    for name in names:
+        tasks.append(("correct", f"correct/{name}.mp3", f"{name}! 정답이에요!"))
+
+    # 6. 문제 안내 154개 (정답듣기 버튼)
+    for name in names:
+        tasks.append(("prompts", f"prompts/{name}.mp3", f"{name}을 찾아봐!"))
+
+    # 7. 힌트 154개
+    for item in data:
+        name = item["name"]
+        kw = item["keyword"].replace("/", ", ").replace("·", ", ")
+        desc = item["desc"].replace("/", ", ").replace("·", ", ")
+        tasks.append(("hints", f"hints/{name}.mp3", f"힌트! {kw}의 티니핑이에요! {desc}"))
+
+    return tasks
+
+
+BATCH_SIZES = {
+    "common": 4,
+    "jamo": 14,
+    "names": 16,
+    "chars": 18,
+    "correct": 12,
+    "prompts": 14,
+    "hints": 6,
+}
+
+STYLE_BY_CAT = {
+    "common": "밝고 다정하고 귀여운 한국 유치원 선생님 톤으로, 아이를 칭찬하듯 신나고 또렷하게 읽어주세요.",
+    "jamo": "밝고 다정한 한국 유치원 선생님 톤으로, 한글 자음·모음 이름을 아이에게 가르쳐주듯 아주 또렷하게 읽어주세요.",
+    "names": "밝고 다정한 한국 유치원 선생님 톤으로, 귀여운 캐릭터 이름을 또렷하게 읽어주세요.",
+    "chars": "밝고 다정한 한국 유치원 선생님 톤으로, 한글 한 글자를 아이에게 가르쳐주듯 맑고 또렷하게 읽어주세요.",
+    "correct": "밝고 신나는 한국 유치원 선생님 톤으로, 정답을 맞힌 아이를 칭찬하듯 읽어주세요.",
+    "prompts": "밝고 다정한 한국 유치원 선생님 톤으로, 아이에게 퀴즈를 내듯 친근하게 읽어주세요.",
+    "hints": "밝고 다정한 한국 유치원 선생님 톤으로, 아이에게 힌트를 알려주듯 자연스럽고 또렷하게 읽어주세요.",
+}
+
+
+def call_gemini_tts(client, cat: str, texts: list[str]) -> bytes:
+    style = STYLE_BY_CAT[cat]
+    if len(texts) == 1:
+        prompt = f"{style}\n아래 문장만 그대로 읽어주세요:\n{texts[0]}"
+    else:
+        joined = "\n\n...\n\n".join(texts)
+        prompt = (
+            f"{style}\n"
+            f"아래 {len(texts)}개 항목을 순서대로 그대로 읽어주세요. "
+            f"각 항목 사이에는 반드시 1.5초 이상 충분히 길게 멈춰서 쉬었다가 다음 항목을 읽어주세요. "
+            f"설명이나 번호는 절대 말하지 말고, 적힌 글자만 읽어주세요:\n\n"
+            f"{joined}"
+        )
+
+    resp = client.models.generate_content(
+        model=MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
+                )
+            ),
+        ),
+    )
+    if (
+        not resp.candidates
+        or not resp.candidates[0].content
+        or not resp.candidates[0].content.parts
+        or not resp.candidates[0].content.parts[0].inline_data
+    ):
+        reason = getattr(resp.candidates[0], "finish_reason", "UNKNOWN") if resp.candidates else "NO_CANDIDATES"
+        raise ValueError(f"Empty audio response (finish_reason={reason})")
+    return resp.candidates[0].content.parts[0].inline_data.data
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--category", type=str, default=None, help="특정 카테고리만 생성 (common, jamo, names, chars, correct, prompts, hints)")
+    parser.add_argument("--max-calls", type=int, default=999, help="이번 실행에서 최대 API 호출 수")
+    parser.add_argument("--delay", type=float, default=22.0, help="무료 API RPM(분당 3회) 준수를 위한 호출 간 대기 초")
+    args = parser.parse_args()
+
+    client = genai.Client(api_key=load_api_key(), http_options={"api_version": "v1beta", "timeout": 60000})
+    done = load_manifest()
+    all_tasks = build_all_tasks()
+
+    pending = [t for t in all_tasks if t[1] not in done and (args.category is None or t[0] == args.category)]
+    print(f"전체 {len(all_tasks)}개 중 완료 {len(done)}개, 남은 작업 {len(pending)}개")
+    if not pending:
+        print("모든 음성이 이미 Gemini TTS로 생성되어 있습니다!")
+        return
+
+    # 카테고리별로 묶기
+    batches = []
+    by_cat = {}
+    for cat, rel, txt in pending:
+        by_cat.setdefault(cat, []).append((rel, txt))
+
+    for cat in ["common", "jamo", "names", "chars", "correct", "prompts", "hints"]:
+        items = by_cat.get(cat, [])
+        bs = BATCH_SIZES[cat]
+        for i in range(0, len(items), bs):
+            batches.append((cat, items[i:i + bs]))
+
+    print(f"총 {len(batches)}개 묶음(API 호출)으로 처리 예정 (최대 호출 제한: {args.max_calls})")
+
+    calls_made = 0
+    saved_files = 0
+    idx = 0
+
+    while idx < len(batches) and calls_made < args.max_calls:
+        cat, items = batches[idx]
+        texts = [t for _, t in items]
+        print(f"\n[{calls_made + 1}] {cat} 묶음 ({len(items)}개): {texts[0]} ~ {texts[-1]}")
+
+        try:
+            pcm = call_gemini_tts(client, cat, texts)
+            calls_made += 1
+        except Exception as e:
+            err_str = str(e)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                print(f"  [한도 도달] 429 응답: {err_str[:220]}")
+                # 일일 한도(PerDay)인지 분당 한도(PerMinute)인지 확인
+                if "PerDay" in err_str or "daily" in err_str.lower() or "GenerateRequestsPerDay" in err_str:
+                    print("  -> 무료 API 일일 한도에 도달하여 여기서 안전하게 중단합니다. (내일 다시 실행하면 이어서 진행됩니다)")
+                    break
+                print("  -> 분당 한도 초과 가능성, 62초 대기 후 1회 재시도...")
+                time.sleep(62)
+                try:
+                    pcm = call_gemini_tts(client, cat, texts)
+                    calls_made += 1
+                except Exception as e2:
+                    print(f"  -> 재시도도 한도 초과: {str(e2)[:200]}\n  -> 안전하게 중단합니다.")
+                    break
+            else:
+                print(f"  [오류] {type(e).__name__}: {err_str[:220]}")
+                idx += 1
+                continue
+
+        if len(items) == 1:
+            clips = [pcm]
+        else:
+            clips = split_pcm_into_n(pcm, len(items), min_inter_gap_ms=260)
+
+        if clips is None:
+            print(f"  [분할 검증 실패] {len(items)}개 구간을 정확히 분리하지 못했습니다.")
+            if len(items) > 4:
+                mid = len(items) // 2
+                print(f"  -> 안전을 위해 {mid}개 + {len(items) - mid}개로 반씩 나눠 재시도합니다.")
+                batches[idx:idx + 1] = [(cat, items[:mid]), (cat, items[mid:])]
+            else:
+                print(f"  -> 소규모 묶음 실패로 건너뜁니다.")
+                idx += 1
+        else:
+            durs = [len(c) / (SAMPLE_RATE * 2) for c in clips]
+            for (rel, _), clip_pcm in zip(items, clips):
+                out_path = os.path.join(AUDIO_DIR, rel)
+                encode_mp3(clip_pcm, out_path)
+                done.add(rel)
+                saved_files += 1
+            save_manifest(done)
+            print(f"  [성공] {len(clips)}개 MP3 저장 완료! (길이 {min(durs):.2f}s ~ {max(durs):.2f}s, 누적 {len(done)}/{len(all_tasks)})")
+            idx += 1
+
+        if idx < len(batches) and calls_made < args.max_calls:
+            time.sleep(args.delay)
+
+    print(f"\n=== 완료 요약 ===")
+    print(f"이번 실행: API 호출 {calls_made}회, MP3 {saved_files}개 생성")
+    print(f"전체 누적: {len(done)} / {len(all_tasks)}개 완료")
+
+
+if __name__ == "__main__":
+    main()

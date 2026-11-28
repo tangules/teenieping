@@ -263,16 +263,20 @@ function playVoiceFile(relPath, fallbackText, force = false) {
   playVoiceSequence([{ path: relPath, text: fallbackText }], force);
 }
 
+// 음성 파일 캐시 무효화 버전 (음성을 재생성할 때 숫자를 올리면 폰에서도 새 목소리가 바로 적용됨)
+const AUDIO_VER = '2';
+const av = p => `${p}?v=${AUDIO_VER}`;
+
 // 음성 조각 만들기
 const V = {
-  name: n => ({ path: `audio/names/${encodeURIComponent(n)}.mp3`, text: n }),
-  prompt: n => ({ path: `audio/prompts/${encodeURIComponent(n)}.mp3`, text: `${n}을 찾아봐!` }),
-  correct: n => ({ path: `audio/correct/${encodeURIComponent(n)}.mp3`, text: `${n}! 정답이에요!` }),
-  char: c => ({ path: `audio/chars/${encodeURIComponent(c)}.mp3`, text: c }),
-  hint: (n, kw) => ({ path: `audio/hints/${encodeURIComponent(n)}.mp3`, text: `힌트! ${kw}의 티니핑이에요.` }),
-  jamo: j => ({ path: `audio/jamo/${encodeURIComponent(j)}.mp3`, text: JAMO_SPOKEN[j] || j }),
-  caught: () => ({ path: 'audio/common/catch.mp3', text: '와! 한 번에 맞혔어요! 티니핑 캐치!' }),
-  almost: () => ({ path: 'audio/common/almost.mp3', text: '잘했어요! 다음엔 한 번에 캐치해 보자!' })
+  name: n => ({ path: av(`audio/names/${encodeURIComponent(n)}.mp3`), text: n }),
+  prompt: n => ({ path: av(`audio/prompts/${encodeURIComponent(n)}.mp3`), text: `${n}을 찾아봐!` }),
+  correct: n => ({ path: av(`audio/correct/${encodeURIComponent(n)}.mp3`), text: `${n}! 정답이에요!` }),
+  char: c => ({ path: av(`audio/chars/${encodeURIComponent(c)}.mp3`), text: c }),
+  hint: (n, kw) => ({ path: av(`audio/hints/${encodeURIComponent(n)}.mp3`), text: `힌트! ${kw}의 티니핑이에요.` }),
+  jamo: j => ({ path: av(`audio/jamo/${encodeURIComponent(j)}.mp3`), text: JAMO_SPOKEN[j] || j }),
+  caught: () => ({ path: av('audio/common/catch.mp3'), text: '와! 한 번에 맞혔어요! 티니핑 캐치!' }),
+  almost: () => ({ path: av('audio/common/almost.mp3'), text: '잘했어요! 다음엔 한 번에 캐치해 보자!' })
 };
 
 function speakName(name, force = false) { playVoiceSequence([V.name(name)], force); }
@@ -324,7 +328,7 @@ function toggleTTS() {
   renderSettings();
   saveSettings();
   if (ttsEnabled) {
-    playVoiceFile('audio/common/tts_on.mp3', '하츄핑 목소리가 켜졌어요, 츄!', true);
+    playVoiceFile(av('audio/common/tts_on.mp3'), '하츄핑 목소리가 켜졌어요, 츄!', true);
   } else {
     stopCurrentVoice();
   }
@@ -484,7 +488,7 @@ function preloadQuestion(q) {
   img.src = q.img;
   const audio = new Audio();
   audio.preload = 'auto';
-  audio.src = `audio/prompts/${encodeURIComponent(q.name)}.mp3`;
+  audio.src = av(`audio/prompts/${encodeURIComponent(q.name)}.mp3`);
 }
 
 loadSettings();
@@ -920,7 +924,7 @@ function showResults() {
   showScreen('result-screen');
   playSound('fanfare');
   fireConfetti(80);
-  playVoiceFile('audio/common/finish.mp3', '우와! 문제를 모두 풀었어요! 정말 잘했어요, 츄!');
+  playVoiceFile(av('audio/common/finish.mp3'), '우와! 문제를 모두 풀었어요! 정말 잘했어요, 츄!');
 
   const newCount = learnedList.filter(i => i.isNew).length;
   document.getElementById('result-score-text').innerHTML =

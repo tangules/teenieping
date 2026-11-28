@@ -12,3 +12,7 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# API 키 등 로컬 비밀 설정 (절대 GitHub에 올리지 않음)
+.env
+voice_samples/

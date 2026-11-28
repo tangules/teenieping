@@ -11,12 +11,24 @@
 import os
 import json
 import asyncio
+import argparse
 import edge_tts
 
 # 프로젝트 루트 = 이 스크립트(scripts/)의 상위 폴더 → 어디서 실행해도 같은 경로를 씁니다.
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_JS = os.path.join(BASE_DIR, "data", "teenieping-data.js")  # 게임과 같은 데이터 파일
 AUDIO_DIR = os.path.join(BASE_DIR, "audio")
+GEMINI_MANIFEST = os.path.join(BASE_DIR, "scripts", ".gemini_voice_done.json")
+
+
+def load_gemini_done() -> set:
+    if os.path.exists(GEMINI_MANIFEST):
+        try:
+            with open(GEMINI_MANIFEST, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            pass
+    return set()
 
 
 def load_teenieping_data() -> list:
@@ -37,12 +49,12 @@ JAMO_NAMES = {
 }
 
 VOICE = "ko-KR-SunHiNeural"
-PITCH = "+50Hz"   # 귀엽고 통통 튀는 하츄핑 스타일 고음역 피치
-RATE = "+6%"     # 밝고 경쾌한 속도
+PITCH = "+6Hz"    # 기계음 왜곡 없이 자연스럽고 밝은 톤
+RATE = "+2%"      # 아이가 듣기 좋은 또렷한 속도
 
 
-async def synth_one(sem: asyncio.Semaphore, text: str, out_path: str):
-    if os.path.exists(out_path) and os.path.getsize(out_path) > 200:
+async def synth_one(sem: asyncio.Semaphore, text: str, out_path: str, force: bool = False):
+    if not force and os.path.exists(out_path) and os.path.getsize(out_path) > 200:
         return
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     async with sem:
@@ -58,6 +70,11 @@ async def synth_one(sem: asyncio.Semaphore, text: str, out_path: str):
 
 
 async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force", action="store_true", help="기존 edge-tts MP3를 덮어씁니다 (Gemini 완료 파일은 항상 보호)")
+    args = parser.parse_args()
+
+    gemini_done = load_gemini_done()
     data = load_teenieping_data()
 
     names = sorted({d["name"] for d in data})
@@ -92,7 +109,18 @@ async def main():
     tasks_info.append(("이건", os.path.join(AUDIO_DIR, "common", "this_is.mp3")))
     tasks_info.append(("찾는 글자는", os.path.join(AUDIO_DIR, "common", "find_char.mp3")))
 
-    print(f"총 {len(tasks_info)}개의 귀여운 하츄핑 톤 음성 파일(MP3) 생성을 시작합니다...")
+    # Gemini TTS로 이미 업그레이드된 파일은 건드리지 않고 보호
+    filtered = []
+    skipped_gemini = 0
+    for text, out_path in tasks_info:
+        rel = os.path.relpath(out_path, AUDIO_DIR).replace("\\", "/")
+        if rel in gemini_done:
+            skipped_gemini += 1
+            continue
+        filtered.append((text, out_path))
+    tasks_info = filtered
+
+    print(f"Gemini 완료 {skipped_gemini}개 보호, 나머지 {len(tasks_info)}개 자연스러운 톤({PITCH}) 음성 생성을 시작합니다...")
     sem = asyncio.Semaphore(20)
 
     total = len(tasks_info)
@@ -100,9 +128,9 @@ async def main():
 
     async def worker(text, path):
         nonlocal completed
-        await synth_one(sem, text, path)
+        await synth_one(sem, text, path, force=args.force)
         completed += 1
-        if completed % 50 == 0 or completed == total:
+        if completed % 100 == 0 or completed == total:
             print(f"  -> 진행률: [{completed}/{total}] ({os.path.basename(path)})")
 
     await asyncio.gather(*(worker(t, p) for t, p in tasks_info))

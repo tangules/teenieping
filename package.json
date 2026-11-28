@@ -6,6 +6,7 @@
   "scripts": {
     "download": "python scripts/download_teenieping_images.py",
     "optimize": "python scripts/optimize_images.py",
-    "voices": "python scripts/generate_cute_voices.py"
+    "voices": "python scripts/generate_cute_voices.py",
+    "voices:gemini": "python scripts/generate_gemini_voices.py"
   }
 }
