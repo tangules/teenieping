@@ -230,11 +230,11 @@ def build_all_tasks():
 
 BATCH_SIZES = {
     "common": 4,
-    "jamo": 14,
-    "names": 16,
-    "chars": 18,
-    "correct": 12,
-    "prompts": 14,
+    "jamo": 12,
+    "names": 12,
+    "chars": 14,
+    "correct": 10,
+    "prompts": 12,
     "hints": 6,
 }
 
@@ -293,7 +293,7 @@ def main():
     parser.add_argument("--delay", type=float, default=22.0, help="무료 API RPM(분당 3회) 준수를 위한 호출 간 대기 초")
     args = parser.parse_args()
 
-    client = genai.Client(api_key=load_api_key(), http_options={"api_version": "v1beta", "timeout": 60000})
+    client = genai.Client(api_key=load_api_key(), http_options={"api_version": "v1beta", "timeout": 90000})
     done = load_manifest()
     all_tasks = build_all_tasks()
 
