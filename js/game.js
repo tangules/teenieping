@@ -264,7 +264,7 @@ function playVoiceFile(relPath, fallbackText, force = false) {
 }
 
 // 음성 파일 캐시 무효화 버전 (음성을 재생성할 때 숫자를 올리면 폰에서도 새 목소리가 바로 적용됨)
-const AUDIO_VER = '3';
+const AUDIO_VER = '4';
 const av = p => `${p}?v=${AUDIO_VER}`;
 
 // 음성 조각 만들기
