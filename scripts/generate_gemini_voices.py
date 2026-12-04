@@ -232,9 +232,9 @@ BATCH_SIZES = {
     "common": 4,
     "jamo": 12,
     "names": 12,
-    "chars": 14,
-    "correct": 10,
-    "prompts": 12,
+    "chars": 7,
+    "correct": 7,
+    "prompts": 8,
     "hints": 6,
 }
 
