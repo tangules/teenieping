@@ -309,7 +309,7 @@ def main():
     for cat, rel, txt in pending:
         by_cat.setdefault(cat, []).append((rel, txt))
 
-    for cat in ["common", "jamo", "names", "chars", "correct", "prompts", "hints"]:
+    for cat in ["common", "jamo", "names", "correct", "prompts", "hints", "chars"]:
         items = by_cat.get(cat, [])
         bs = BATCH_SIZES[cat]
         for i in range(0, len(items), bs):
