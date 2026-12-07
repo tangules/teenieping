@@ -234,7 +234,7 @@ BATCH_SIZES = {
     "names": 12,
     "chars": 7,
     "correct": 7,
-    "prompts": 8,
+    "prompts": 6,
     "hints": 6,
 }
 
