@@ -86,12 +86,69 @@ def encode_mp3(pcm_bytes: bytes, out_path: str):
         f.write(mp3_data)
 
 
-def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 320, pad_ms: int = 70):
+def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_inter_gap_ms: int, micro_gap_frames: int):
+    active = [e > thresh for e in energies]
+
+    islands = []
+    i = 0
+    while i < num_frames:
+        if active[i]:
+            start = i
+            while i < num_frames and active[i]:
+                i += 1
+            if i - start >= 3:
+                islands.append([start, i])
+        else:
+            i += 1
+
+    if len(islands) < n:
+        return None
+
+    merged = [islands[0]]
+    for seg in islands[1:]:
+        if seg[0] - merged[-1][1] <= micro_gap_frames:
+            merged[-1][1] = seg[1]
+        else:
+            merged.append(seg)
+    islands = merged
+
+    if len(islands) < n:
+        return None
+
+    while len(islands) > n:
+        min_gap = 10**9
+        min_idx = 0
+        for idx in range(len(islands) - 1):
+            gap = islands[idx + 1][0] - islands[idx][1]
+            if gap < min_gap:
+                min_gap = gap
+                min_idx = idx
+        islands[min_idx][1] = islands[min_idx + 1][1]
+        del islands[min_idx + 1]
+
+    min_gap_frames = min_inter_gap_ms // 10
+    for idx in range(len(islands) - 1):
+        if islands[idx + 1][0] - islands[idx][1] < min_gap_frames:
+            return None
+
+    durs = [(seg[1] - seg[0]) * 10 for seg in islands]
+    if min(durs) < 120:
+        return None
+
+    # 잡음 1조각이 독립 구간으로 잘못 잡히는 것 방지 (중앙값 대비 지나치게 짧은 구간 거부)
+    if n >= 3:
+        sorted_durs = sorted(durs)
+        median_dur = sorted_durs[n // 2]
+        if min(durs) < median_dur * 0.25:
+            return None
+
+    return islands
+
+
+def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_ms: int = 70):
     """
-    24kHz 16-bit mono PCM에서 무음 구간을 분석해 정확히 n개의 구간으로 분할합니다.
-    - 먼저 발화 구간(island)을 찾고, 120ms 이하 미세 끊김을 합칩니다.
-    - 구간 수가 n보다 많으면, 구간 사이 무음이 가장 짧은 인접 쌍부터 합쳐 정확히 n개로 맞춥니다.
-    - 최종 남은 구간 사이 최소 무음이 min_inter_gap_ms 미만이면 신뢰도 부족으로 None 반환.
+    24kHz 16-bit mono PCM에서 다중 임계값/무음 간격을 자동 탐색해 정확히 n개 구간으로 분할합니다.
+    - 엄격한 기준부터 점진적으로 완화하며 탐색해, 이미 받아온 음성을 버리지 않고 최대한 살립니다.
     """
     samples = array.array("h")
     samples.frombytes(pcm_bytes)
@@ -99,7 +156,6 @@ def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 320, pad_
     if total == 0:
         return None
 
-    # 10ms 프레임 단위로 RMS(평균 절대 진폭) 계산
     frame_len = SAMPLE_RATE // 100  # 240 samples = 10ms
     num_frames = total // frame_len
     energies = []
@@ -112,62 +168,21 @@ def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 320, pad_
     if peak < 200:
         return None
 
-    # 노이즈 플로어 대비 발화 임계값 (너무 크지도 작지도 않게)
-    thresh = max(180.0, peak * 0.035)
-    active = [e > thresh for e in energies]
+    islands = None
+    # 엄격한 기준 -> 유연한 기준 순서로 자동 탐색 (추가 API 호출 0회)
+    for gap_ms in [min_inter_gap_ms, 200, 150]:
+        for ratio in [0.035, 0.05, 0.025, 0.07, 0.09, 0.018]:
+            thresh = max(140.0, peak * ratio)
+            micro_frames = 12 if gap_ms >= 200 else 8
+            cand = _try_split_energies(energies, num_frames, n, thresh, gap_ms, micro_frames)
+            if cand is not None:
+                islands = cand
+                break
+        if islands is not None:
+            break
 
-    # 연속된 발화 프레임 묶기
-    islands = []
-    i = 0
-    while i < num_frames:
-        if active[i]:
-            start = i
-            while i < num_frames and active[i]:
-                i += 1
-            # 30ms 미만 잡음(클릭 등) 제거
-            if i - start >= 3:
-                islands.append([start, i])
-        else:
-            i += 1
-
-    if len(islands) < n:
+    if islands is None:
         return None
-
-    # 120ms(12프레임) 이하 짧은 숨쉼/자음 끊김은 먼저 병합
-    merged = [islands[0]]
-    for seg in islands[1:]:
-        if seg[0] - merged[-1][1] <= 12:
-            merged[-1][1] = seg[1]
-        else:
-            merged.append(seg)
-    islands = merged
-
-    if len(islands) < n:
-        return None
-
-    # 구간이 n보다 많으면, 사이 무음 간격이 가장 짧은 쌍부터 합쳐서 정확히 n개로 맞춤
-    while len(islands) > n:
-        min_gap = 10**9
-        min_idx = 0
-        for idx in range(len(islands) - 1):
-            gap = islands[idx + 1][0] - islands[idx][1]
-            if gap < min_gap:
-                min_gap = gap
-                min_idx = idx
-        islands[min_idx][1] = islands[min_idx + 1][1]
-        del islands[min_idx + 1]
-
-    # 검증: 최종 n개 구간 사이의 최소 무음이 충분한지, 각 구간 길이가 정상인지 확인
-    min_gap_frames = min_inter_gap_ms // 10
-    for idx in range(len(islands) - 1):
-        gap = islands[idx + 1][0] - islands[idx][1]
-        if gap < min_gap_frames:
-            return None
-
-    for seg in islands:
-        dur_ms = (seg[1] - seg[0]) * 10
-        if dur_ms < 120:
-            return None
 
     # 앞뒤 여백(pad_ms)을 자연스럽게 포함하되 이웃 구간과 겹치지 않도록 자름
     pad_frames = pad_ms // 10
@@ -234,8 +249,8 @@ BATCH_SIZES = {
     "names": 12,
     "chars": 7,
     "correct": 7,
-    "prompts": 6,
-    "hints": 6,
+    "prompts": 10,
+    "hints": 8,
 }
 
 STYLE_BY_CAT = {
@@ -293,7 +308,7 @@ def main():
     parser.add_argument("--delay", type=float, default=22.0, help="무료 API RPM(분당 3회) 준수를 위한 호출 간 대기 초")
     args = parser.parse_args()
 
-    client = genai.Client(api_key=load_api_key(), http_options={"api_version": "v1beta", "timeout": 90000})
+    client = genai.Client(api_key=load_api_key(), http_options={"api_version": "v1beta", "timeout": 120000})
     done = load_manifest()
     all_tasks = build_all_tasks()
 
