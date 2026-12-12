@@ -86,7 +86,7 @@ def encode_mp3(pcm_bytes: bytes, out_path: str):
         f.write(mp3_data)
 
 
-def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_inter_gap_ms: int, micro_gap_frames: int):
+def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_inter_gap_ms: int, micro_gap_frames: int, min_dur_ms: int = 120):
     active = [e > thresh for e in energies]
 
     islands = []
@@ -132,20 +132,20 @@ def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_in
             return None
 
     durs = [(seg[1] - seg[0]) * 10 for seg in islands]
-    if min(durs) < 120:
+    if min(durs) < min_dur_ms:
         return None
 
     # 잡음 1조각이 독립 구간으로 잘못 잡히는 것 방지 (중앙값 대비 지나치게 짧은 구간 거부)
     if n >= 3:
         sorted_durs = sorted(durs)
         median_dur = sorted_durs[n // 2]
-        if min(durs) < median_dur * 0.25:
+        if min(durs) < median_dur * 0.32:
             return None
 
     return islands
 
 
-def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_ms: int = 70):
+def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_ms: int = 70, min_dur_ms: int = 120):
     """
     24kHz 16-bit mono PCM에서 다중 임계값/무음 간격을 자동 탐색해 정확히 n개 구간으로 분할합니다.
     - 엄격한 기준부터 점진적으로 완화하며 탐색해, 이미 받아온 음성을 버리지 않고 최대한 살립니다.
@@ -174,7 +174,7 @@ def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_
         for ratio in [0.035, 0.05, 0.025, 0.07, 0.09, 0.018]:
             thresh = max(140.0, peak * ratio)
             micro_frames = 12 if gap_ms >= 200 else 8
-            cand = _try_split_energies(energies, num_frames, n, thresh, gap_ms, micro_frames)
+            cand = _try_split_energies(energies, num_frames, n, thresh, gap_ms, micro_frames, min_dur_ms=min_dur_ms)
             if cand is not None:
                 islands = cand
                 break
@@ -250,7 +250,7 @@ BATCH_SIZES = {
     "chars": 7,
     "correct": 7,
     "prompts": 10,
-    "hints": 8,
+    "hints": 5,
 }
 
 STYLE_BY_CAT = {
@@ -368,7 +368,8 @@ def main():
         if len(items) == 1:
             clips = [pcm]
         else:
-            clips = split_pcm_into_n(pcm, len(items), min_inter_gap_ms=260)
+            min_dur = 3500 if cat == "hints" else 120
+            clips = split_pcm_into_n(pcm, len(items), min_inter_gap_ms=260, min_dur_ms=min_dur)
 
         if clips is None:
             print(f"  [분할 검증 실패] {len(items)}개 구간을 정확히 분리하지 못했습니다.")
