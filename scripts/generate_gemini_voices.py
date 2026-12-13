@@ -250,7 +250,7 @@ BATCH_SIZES = {
     "chars": 7,
     "correct": 7,
     "prompts": 10,
-    "hints": 5,
+    "hints": 3,
 }
 
 STYLE_BY_CAT = {
@@ -312,20 +312,44 @@ def main():
     done = load_manifest()
     all_tasks = build_all_tasks()
 
+    # 같은 대사를 공유하는 파일(예: 6기 일반 프린세스핑 15종 힌트)은 1번만 생성해서 복사
     pending = [t for t in all_tasks if t[1] not in done and (args.category is None or t[0] == args.category)]
+
+    # 이미 완료된 파일과 대사가 완전히 동일한 미완료 파일은 API 호출 없이 바로 복사
+    done_text_to_rel = {txt: rel for _, rel, txt in all_tasks if rel in done}
+    reused = 0
+    still_pending = []
+    for cat, rel, txt in pending:
+        if txt in done_text_to_rel:
+            src_path = os.path.join(AUDIO_DIR, done_text_to_rel[txt])
+            dst_path = os.path.join(AUDIO_DIR, rel)
+            if os.path.exists(src_path):
+                with open(src_path, "rb") as sf, open(dst_path, "wb") as df:
+                    df.write(sf.read())
+                done.add(rel)
+                reused += 1
+                continue
+        still_pending.append((cat, rel, txt))
+    if reused:
+        save_manifest(done)
+        print(f"동일 대사 {reused}개 파일은 기존 Gemini 음성 복사로 즉시 완료!")
+    pending = still_pending
+
     print(f"전체 {len(all_tasks)}개 중 완료 {len(done)}개, 남은 작업 {len(pending)}개")
     if not pending:
         print("모든 음성이 이미 Gemini TTS로 생성되어 있습니다!")
         return
 
-    # 카테고리별로 묶기
+    # 카테고리별로 묶기 (같은 대사가 여러 파일이면 대표 1개만 호출하고 나머지는 복사 목록에 묶음)
     batches = []
     by_cat = {}
     for cat, rel, txt in pending:
-        by_cat.setdefault(cat, []).append((rel, txt))
+        cat_map = by_cat.setdefault(cat, {})
+        cat_map.setdefault(txt, []).append(rel)
 
     for cat in ["common", "jamo", "names", "correct", "prompts", "hints", "chars"]:
-        items = by_cat.get(cat, [])
+        cat_map = by_cat.get(cat, {})
+        items = [(rels, txt) for txt, rels in cat_map.items()]
         bs = BATCH_SIZES[cat]
         for i in range(0, len(items), bs):
             batches.append((cat, items[i:i + bs]))
@@ -382,13 +406,16 @@ def main():
                 idx += 1
         else:
             durs = [len(c) / (SAMPLE_RATE * 2) for c in clips]
-            for (rel, _), clip_pcm in zip(items, clips):
-                out_path = os.path.join(AUDIO_DIR, rel)
-                encode_mp3(clip_pcm, out_path)
-                done.add(rel)
-                saved_files += 1
+            batch_saved = 0
+            for (rels, _), clip_pcm in zip(items, clips):
+                for rel in rels:
+                    out_path = os.path.join(AUDIO_DIR, rel)
+                    encode_mp3(clip_pcm, out_path)
+                    done.add(rel)
+                    saved_files += 1
+                    batch_saved += 1
             save_manifest(done)
-            print(f"  [성공] {len(clips)}개 MP3 저장 완료! (길이 {min(durs):.2f}s ~ {max(durs):.2f}s, 누적 {len(done)}/{len(all_tasks)})")
+            print(f"  [성공] {batch_saved}개 MP3 저장 완료! (길이 {min(durs):.2f}s ~ {max(durs):.2f}s, 누적 {len(done)}/{len(all_tasks)})")
             idx += 1
 
         if idx < len(batches) and calls_made < args.max_calls:
