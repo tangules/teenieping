@@ -86,7 +86,85 @@ def encode_mp3(pcm_bytes: bytes, out_path: str):
         f.write(mp3_data)
 
 
-def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_inter_gap_ms: int, micro_gap_frames: int, min_dur_ms: int = 120):
+def _dp_partition_islands(islands, weights, min_gap_frames: int, min_dur_ms: int):
+    """
+    텍스트 길이 비율(weights)과 무음 간격을 함께 고려해 K개 발화 구간을 정확히 n개로 최적 분할합니다.
+    (힌트처럼 문장 내부에도 쉼표/느낌표 쉼이 있는 경우, 내부 쉼을 경계로 오인하는 문제를 방지)
+    """
+    k = len(islands)
+    n = len(weights)
+    if k < n:
+        return None
+
+    total_w = sum(weights)
+    total_speech = sum(ed - st for st, ed in islands)
+    if total_w <= 0 or total_speech <= 0:
+        return None
+
+    # 누적 발화 길이 (프레임 단위)
+    pref_speech = [0] * (k + 1)
+    for idx, (st, ed) in enumerate(islands):
+        pref_speech[idx + 1] = pref_speech[idx] + (ed - st)
+
+    min_dur_frames = min_dur_ms / 10.0
+    NEG_INF = -1e18
+
+    # dp[i][j] = 앞 i개 항목에 islands[0..j-1]을 배정했을 때 최대 점수
+    dp = [[NEG_INF] * (k + 1) for _ in range(n + 1)]
+    parent = [[-1] * (k + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+
+    for i in range(1, n + 1):
+        expected_speech = total_speech * (weights[i - 1] / total_w)
+        lo_speech = expected_speech * 0.48
+        hi_speech = expected_speech * 1.75
+
+        for j in range(i, k - (n - i) + 1):
+            best_val = NEG_INF
+            best_p = -1
+            for p in range(i - 1, j):
+                if dp[i - 1][p] <= NEG_INF / 2:
+                    continue
+                # 이전 그룹과의 경계 무음 간격 검사 (i > 1일 때)
+                gap_bonus = 0.0
+                if i > 1:
+                    gap = islands[p][0] - islands[p - 1][1]
+                    if gap < min_gap_frames:
+                        continue
+                    gap_bonus = min(gap, 250) * 0.025  # 긴 무음 경계에 높은 가산점
+
+                seg_span = islands[j - 1][1] - islands[p][0]
+                if seg_span < min_dur_frames:
+                    continue
+
+                seg_speech = pref_speech[j] - pref_speech[p]
+                if seg_speech < lo_speech or seg_speech > hi_speech:
+                    continue
+
+                len_penalty = abs(seg_speech - expected_speech) / max(expected_speech, 1.0)
+                score = dp[i - 1][p] + gap_bonus - len_penalty * 2.0
+                if score > best_val:
+                    best_val = score
+                    best_p = p
+
+            dp[i][j] = best_val
+            parent[i][j] = best_p
+
+    if dp[n][k] <= NEG_INF / 2:
+        return None
+
+    # 역추적으로 n개 그룹 복원
+    groups = []
+    cur = k
+    for i in range(n, 0, -1):
+        prev = parent[i][cur]
+        groups.append([islands[prev][0], islands[cur - 1][1]])
+        cur = prev
+    groups.reverse()
+    return groups
+
+
+def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_inter_gap_ms: int, micro_gap_frames: int, min_dur_ms: int = 120, weights=None):
     active = [e > thresh for e in energies]
 
     islands = []
@@ -115,6 +193,12 @@ def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_in
     if len(islands) < n:
         return None
 
+    min_gap_frames = min_inter_gap_ms // 10
+
+    # 텍스트 길이 가중치가 주어지면 DP 기반 최적 분할 우선 사용 (문장 내 쉼표/느낌표 오분할 방지)
+    if weights is not None and len(weights) == n:
+        return _dp_partition_islands(islands, weights, min_gap_frames, min_dur_ms)
+
     while len(islands) > n:
         min_gap = 10**9
         min_idx = 0
@@ -126,7 +210,6 @@ def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_in
         islands[min_idx][1] = islands[min_idx + 1][1]
         del islands[min_idx + 1]
 
-    min_gap_frames = min_inter_gap_ms // 10
     for idx in range(len(islands) - 1):
         if islands[idx + 1][0] - islands[idx][1] < min_gap_frames:
             return None
@@ -145,7 +228,7 @@ def _try_split_energies(energies, num_frames: int, n: int, thresh: float, min_in
     return islands
 
 
-def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_ms: int = 70, min_dur_ms: int = 120):
+def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_ms: int = 70, min_dur_ms: int = 120, texts=None):
     """
     24kHz 16-bit mono PCM에서 다중 임계값/무음 간격을 자동 탐색해 정확히 n개 구간으로 분할합니다.
     - 엄격한 기준부터 점진적으로 완화하며 탐색해, 이미 받아온 음성을 버리지 않고 최대한 살립니다.
@@ -168,13 +251,21 @@ def split_pcm_into_n(pcm_bytes: bytes, n: int, min_inter_gap_ms: int = 260, pad_
     if peak < 200:
         return None
 
+    # 텍스트 길이 기반 기대 발화 비율 (공백/기호 제외한 실글자 수 기준)
+    weights = None
+    if texts is not None and len(texts) == n:
+        weights = [max(1, sum(1 for c in t if c.isalnum())) for t in texts]
+
     islands = None
     # 엄격한 기준 -> 유연한 기준 순서로 자동 탐색 (추가 API 호출 0회)
     for gap_ms in [min_inter_gap_ms, 200, 150]:
         for ratio in [0.035, 0.05, 0.025, 0.07, 0.09, 0.018]:
             thresh = max(140.0, peak * ratio)
             micro_frames = 12 if gap_ms >= 200 else 8
-            cand = _try_split_energies(energies, num_frames, n, thresh, gap_ms, micro_frames, min_dur_ms=min_dur_ms)
+            cand = _try_split_energies(
+                energies, num_frames, n, thresh, gap_ms, micro_frames,
+                min_dur_ms=min_dur_ms, weights=weights
+            )
             if cand is not None:
                 islands = cand
                 break
@@ -250,7 +341,7 @@ BATCH_SIZES = {
     "chars": 7,
     "correct": 7,
     "prompts": 10,
-    "hints": 3,
+    "hints": 5,
 }
 
 STYLE_BY_CAT = {
@@ -393,7 +484,7 @@ def main():
             clips = [pcm]
         else:
             min_dur = 3500 if cat == "hints" else 120
-            clips = split_pcm_into_n(pcm, len(items), min_inter_gap_ms=260, min_dur_ms=min_dur)
+            clips = split_pcm_into_n(pcm, len(items), min_inter_gap_ms=260, min_dur_ms=min_dur, texts=texts)
 
         if clips is None:
             print(f"  [분할 검증 실패] {len(items)}개 구간을 정확히 분리하지 못했습니다.")
