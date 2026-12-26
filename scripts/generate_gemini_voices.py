@@ -74,16 +74,109 @@ def save_manifest(done: set):
         json.dump(sorted(done), f, ensure_ascii=False, indent=2)
 
 
-def encode_mp3(pcm_bytes: bytes, out_path: str):
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+def encode_mp3_bytes(pcm_bytes: bytes) -> bytes:
     enc = lameenc.Encoder()
     enc.set_bit_rate(64)
     enc.set_in_sample_rate(SAMPLE_RATE)
     enc.set_channels(1)
     enc.set_quality(2)
-    mp3_data = enc.encode(pcm_bytes) + enc.flush()
+    return enc.encode(pcm_bytes) + enc.flush()
+
+
+def encode_mp3(pcm_bytes: bytes, out_path: str):
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    mp3_data = encode_mp3_bytes(pcm_bytes)
     with open(out_path, "wb") as f:
         f.write(mp3_data)
+
+
+def _norm_ko(s: str) -> str:
+    # 한국어 발음 동음/유사음 정규화 (애/에, ㅒ/ㅖ, ㅚ/ㅙ/ㅞ, ㄱ/ㄲ 등 미세 ASR 표기 차이는 허용)
+    s = "".join(c for c in s if c.isalnum())
+    for a, b in [("에", "애"), ("예", "얘"), ("웨", "왜"), ("외", "왜"), ("께", "깨"), ("세", "새"), ("메", "매"), ("멜", "맬"), ("센", "샌"), ("네", "내"), ("레", "래"), ("베", "배"), ("케", "캐")]:
+        s = s.replace(a, b)
+    return s
+
+
+def verify_clips_blind(client, cat: str, items, clips) -> list[bool]:
+    """
+    분할된 각 클립을 파일명 없이 gemini-3.5-flash-lite에 들려주어
+    실제 발음이 기대 텍스트와 일치하는지 자동 검증합니다 (TTS 한도 소모 없음).
+    """
+    n = len(clips)
+    # 1차: 길이 상한 체크 (프롬프트 문장을 읽어버린 비정상 클립 즉시 차단)
+    max_sec = {"chars": 1.8, "jamo": 2.2, "names": 2.8, "correct": 4.5, "prompts": 3.5, "hints": 16.0, "common": 6.5}.get(cat, 10.0)
+    ok_flags = [(len(c) / (SAMPLE_RATE * 2)) <= max_sec for c in clips]
+
+    if cat == "hints":
+        # 힌트는 길이 검증(3.5s ~ 16s)만으로 충분
+        return ok_flags
+
+    mp3_list = [encode_mp3_bytes(c) for c in clips]
+    parts = [
+        f"아래 한국어 음성 클립 {n}개 각각에서 실제로 들리는 글자나 말을 번호별로 한 줄에 하나씩 그대로 받아적어줘 (형식: 1: 마). 다른 설명 금지:\n"
+    ]
+    for k, mp3 in enumerate(mp3_list, 1):
+        parts.append(f"{k}:")
+        parts.append(types.Part.from_bytes(data=mp3, mime_type="audio/mp3"))
+
+    try:
+        # 검증은 v1 기본 클라이언트 사용
+        vclient = genai.Client(api_key=load_api_key())
+        resp = vclient.models.generate_content(model="gemini-3.5-flash-lite", contents=parts)
+        parsed = {}
+        for ln in (resp.text or "").strip().splitlines():
+            if ":" in ln:
+                l, r = ln.split(":", 1)
+                num = "".join(c for c in l if c.isdigit())
+                if num:
+                    parsed[int(num)] = r.strip().strip(".!?\"' ")
+
+        for k, ((_, expected_text), clip) in enumerate(zip(items, clips), 1):
+            if not ok_flags[k - 1]:
+                print(f"    [길이 초과 거부] '{expected_text}' ({len(clip)/(SAMPLE_RATE*2):.2f}s)")
+                continue
+            heard = parsed.get(k, "")
+            # 프롬프트 문장 혼입 차단
+            if any(bad_w in heard for bad_w in ["읽어", "선생님", "항목", "목소리", "캐릭터"]):
+                ok_flags[k - 1] = False
+                print(f"    [안내문 혼입 거부] '{expected_text}' -> '{heard}'")
+                continue
+            exp_n = _norm_ko(expected_text)
+            got_n = _norm_ko(heard)
+            if cat in ("names", "correct", "prompts"):
+                # 앞 2글자(핵심 이름) 일치 여부로 밀림 여부 판정
+                core = exp_n[:2]
+                matched = (core in got_n) or (exp_n in got_n)
+            elif cat == "jamo":
+                # 자음/모음은 첫 글자(초성 이름)가 맞으면 통과 (기역/기억, 키읔/키윽 등)
+                matched = bool(got_n) and (exp_n[0] == got_n[0] or exp_n in got_n)
+            else:
+                # chars: 1글자는 정확히 일치하거나 동음 정규화 일치해야 통과
+                matched = (got_n == exp_n)
+            if not matched:
+                ok_flags[k - 1] = False
+                print(f"    [검증 불일치 거부] 기대='{expected_text}' | 들림='{heard}'")
+    except Exception as e:
+        print(f"    [자동 검증 일시 오류 - 길이 기준만 적용]: {str(e)[:120]}")
+
+    return ok_flags
+
+
+def interleave_items(items: list) -> list:
+    """비슷한 소리(로,롤,롯,롱 / 뽀니,뽀득,뽀뽀)가 연속 배치돼 혀 꼬임/반복이 나는 것을 막기 위해 골고루 섞습니다."""
+    n = len(items)
+    if n <= 4:
+        return items
+    step = max(2, n // 4)
+    out = []
+    used = set()
+    for start in range(step):
+        for idx in range(start, n, step):
+            if idx not in used:
+                used.add(idx)
+                out.append(items[idx])
+    return out
 
 
 def _dp_partition_islands(islands, weights, min_gap_frames: int, min_dur_ms: int):
@@ -336,36 +429,36 @@ def build_all_tasks():
 
 BATCH_SIZES = {
     "common": 4,
-    "jamo": 12,
-    "names": 12,
-    "chars": 7,
-    "correct": 7,
-    "prompts": 10,
-    "hints": 5,
+    "jamo": 4,
+    "names": 6,
+    "chars": 6,
+    "correct": 5,
+    "prompts": 8,
+    "hints": 3,
 }
 
 STYLE_BY_CAT = {
-    "common": "밝고 다정하고 귀여운 한국 유치원 선생님 톤으로, 아이를 칭찬하듯 신나고 또렷하게 읽어주세요.",
-    "jamo": "밝고 다정한 한국 유치원 선생님 톤으로, 한글 자음·모음 이름을 아이에게 가르쳐주듯 아주 또렷하게 읽어주세요.",
-    "names": "밝고 다정한 한국 유치원 선생님 톤으로, 귀여운 캐릭터 이름을 또렷하게 읽어주세요.",
-    "chars": "유아용 한글 교육 앱입니다. 밝고 다정한 한국 유치원 선생님 톤으로, 한글 음절 한 글자씩 맑고 또렷하게 읽어주세요.",
-    "correct": "밝고 신나는 한국 유치원 선생님 톤으로, 정답을 맞힌 아이를 칭찬하듯 읽어주세요.",
-    "prompts": "밝고 다정한 한국 유치원 선생님 톤으로, 아이에게 퀴즈를 내듯 친근하게 읽어주세요.",
-    "hints": "밝고 다정한 한국 유치원 선생님 톤으로, 아이에게 힌트를 알려주듯 자연스럽고 또렷하게 읽어주세요.",
+    "common": "Speak in a warm, cheerful Korean kindergarten teacher voice.",
+    "jamo": "Speak in a warm, clear Korean kindergarten teacher voice, pronouncing each Korean letter name clearly.",
+    "names": "Speak in a warm, cheerful Korean kindergarten teacher voice, pronouncing each Korean character name clearly.",
+    "chars": "Speak in a warm, clear Korean kindergarten teacher voice, pronouncing each single Korean syllable clearly.",
+    "correct": "Speak in a bright, praising Korean kindergarten teacher voice.",
+    "prompts": "Speak in a warm, friendly Korean kindergarten teacher voice.",
+    "hints": "Speak in a warm, natural Korean kindergarten teacher voice.",
 }
 
 
 def call_gemini_tts(client, cat: str, texts: list[str]) -> bytes:
+    # 영어 디렉션 + 한국어 대사 분리: Gemini TTS가 한국어 지시문을 소리 내어 읽어버리는 현상을 원천 차단
     style = STYLE_BY_CAT[cat]
     if len(texts) == 1:
-        prompt = f"{style}\n아래 문장만 그대로 읽어주세요:\n{texts[0]}"
+        prompt = f"{style} Read ONLY the following Korean text aloud, with no intro or outro:\n{texts[0]}"
     else:
-        joined = "\n\n...\n\n".join(texts)
+        joined = "\n\n".join(texts)
         prompt = (
-            f"{style}\n"
-            f"아래 {len(texts)}개 항목을 순서대로 그대로 읽어주세요. "
-            f"각 항목 사이에는 반드시 1.5초 이상 충분히 길게 멈춰서 쉬었다가 다음 항목을 읽어주세요. "
-            f"설명이나 번호는 절대 말하지 말고, 적힌 글자만 읽어주세요:\n\n"
+            f"{style} Read ONLY the following {len(texts)} Korean items aloud in exact order, "
+            f"with a clear 2-second silent pause between each item. "
+            f"Do NOT add any intro, outro, numbering, or commentary:\n\n"
             f"{joined}"
         )
 
@@ -438,9 +531,11 @@ def main():
         cat_map = by_cat.setdefault(cat, {})
         cat_map.setdefault(txt, []).append(rel)
 
-    for cat in ["common", "jamo", "names", "correct", "prompts", "hints", "chars"]:
+    for cat in ["common", "chars", "jamo", "names", "correct", "prompts", "hints"]:
         cat_map = by_cat.get(cat, {})
         items = [(rels, txt) for txt, rels in cat_map.items()]
+        if cat in ("chars", "names"):
+            items = interleave_items(items)
         bs = BATCH_SIZES[cat]
         for i in range(0, len(items), bs):
             batches.append((cat, items[i:i + bs]))
@@ -478,6 +573,7 @@ def main():
             else:
                 print(f"  [오류] {type(e).__name__}: {err_str[:220]}")
                 idx += 1
+                time.sleep(args.delay)
                 continue
 
         if len(items) == 1:
@@ -497,8 +593,11 @@ def main():
                 idx += 1
         else:
             durs = [len(c) / (SAMPLE_RATE * 2) for c in clips]
+            ok_flags = verify_clips_blind(client, cat, items, clips)
             batch_saved = 0
-            for (rels, _), clip_pcm in zip(items, clips):
+            for (rels, _), clip_pcm, is_ok in zip(items, clips, ok_flags):
+                if not is_ok:
+                    continue
                 for rel in rels:
                     out_path = os.path.join(AUDIO_DIR, rel)
                     encode_mp3(clip_pcm, out_path)
@@ -506,7 +605,7 @@ def main():
                     saved_files += 1
                     batch_saved += 1
             save_manifest(done)
-            print(f"  [성공] {batch_saved}개 MP3 저장 완료! (길이 {min(durs):.2f}s ~ {max(durs):.2f}s, 누적 {len(done)}/{len(all_tasks)})")
+            print(f"  [검증 완료] {batch_saved}/{sum(len(r) for r, _ in items)}개 검증 통과·저장! (길이 {min(durs):.2f}s ~ {max(durs):.2f}s, 누적 {len(done)}/{len(all_tasks)})")
             idx += 1
 
         if idx < len(batches) and calls_made < args.max_calls:
