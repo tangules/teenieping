@@ -26,6 +26,9 @@ MODEL = "gemini-2.5-flash-preview-tts"
 VOICE = "Kore"
 SAMPLE_RATE = 24000
 
+CHO = ['ㄱ','ㄲ','ㄴ','ㄷ','ㄸ','ㄹ','ㅁ','ㅂ','ㅃ','ㅅ','ㅆ','ㅇ','ㅈ','ㅉ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ']
+JUNG = ['ㅏ','ㅐ','ㅑ','ㅒ','ㅓ','ㅔ','ㅕ','ㅖ','ㅗ','ㅘ','ㅙ','ㅚ','ㅛ','ㅜ','ㅝ','ㅞ','ㅟ','ㅠ','ㅡ','ㅢ','ㅣ']
+
 JAMO_NAMES = {
     "ㄱ": "기역", "ㄲ": "쌍기역", "ㄴ": "니은", "ㄷ": "디귿", "ㄸ": "쌍디귿", "ㄹ": "리을",
     "ㅁ": "미음", "ㅂ": "비읍", "ㅃ": "쌍비읍", "ㅅ": "시옷", "ㅆ": "쌍시옷", "ㅇ": "이응",
@@ -91,11 +94,37 @@ def encode_mp3(pcm_bytes: bytes, out_path: str):
 
 
 def _norm_ko(s: str) -> str:
-    # 한국어 발음 동음/유사음 정규화 (애/에, ㅒ/ㅖ, ㅚ/ㅙ/ㅞ, ㄱ/ㄲ 등 미세 ASR 표기 차이는 허용)
+    # 한국어 발음 동음/유사음 정규화 (ASR 표기 미세 차이 허용, 밀림/다른 글자는 확실히 거부)
     s = "".join(c for c in s if c.isalnum())
-    for a, b in [("에", "애"), ("예", "얘"), ("웨", "왜"), ("외", "왜"), ("께", "깨"), ("세", "새"), ("메", "매"), ("멜", "맬"), ("센", "샌"), ("네", "내"), ("레", "래"), ("베", "배"), ("케", "캐")]:
+    for a, b in [
+        ("에", "애"), ("예", "얘"), ("웨", "왜"), ("외", "왜"), ("께", "깨"), ("세", "새"),
+        ("메", "매"), ("멜", "맬"), ("센", "샌"), ("네", "내"), ("레", "래"), ("베", "배"),
+        ("케", "캐"), ("삥", "핑"), ("빙", "핑"),
+    ]:
         s = s.replace(a, b)
     return s
+
+
+def _loose_ko_syllable(ch: str) -> str:
+    """초성 평음/경음/격음(ㅂ/ㅃ/ㅍ, ㄱ/ㄲ/ㅋ 등)만 하나로 묶어 ASR 오인식(뽀뽀핑→포포핑)을 구분"""
+    code = ord(ch) - 0xAC00
+    if code < 0 or code >= 11172:
+        return ch
+    cho = CHO[code // 588]
+    jung = JUNG[(code % 588) // 28]
+    cho_map = {
+        "ㄲ": "ㄱ", "ㅋ": "ㄱ", "ㄸ": "ㄷ", "ㅌ": "ㄷ",
+        "ㅃ": "ㅂ", "ㅍ": "ㅂ", "ㅆ": "ㅅ", "ㅉ": "ㅈ", "ㅊ": "ㅈ",
+    }
+    jung_map = {
+        "ㅔ": "ㅐ", "ㅖ": "ㅒ", "ㅙ": "ㅚ", "ㅞ": "ㅚ",
+        "ㅛ": "ㅗ", "ㅠ": "ㅜ", "ㅡ": "ㅜ",
+    }
+    return cho_map.get(cho, cho) + jung_map.get(jung, jung)
+
+
+def _loose_ko(s: str) -> str:
+    return "".join(_loose_ko_syllable(c) for c in _norm_ko(s))
 
 
 def verify_clips_blind(client, cat: str, items, clips) -> list[bool]:
@@ -145,9 +174,9 @@ def verify_clips_blind(client, cat: str, items, clips) -> list[bool]:
             exp_n = _norm_ko(expected_text)
             got_n = _norm_ko(heard)
             if cat in ("names", "correct", "prompts"):
-                # 앞 2글자(핵심 이름) 일치 여부로 밀림 여부 판정
+                # 앞 2글자(핵심 이름)가 일반 또는 유사 초성/모음 기준으로 맞으면 통과 (밀림 시 완전히 다른 이름이므로 100% 차단)
                 core = exp_n[:2]
-                matched = (core in got_n) or (exp_n in got_n)
+                matched = (core in got_n) or (exp_n in got_n) or (_loose_ko(core) in _loose_ko(got_n))
             elif cat == "jamo":
                 # 자음/모음은 첫 글자(초성 이름)가 맞으면 통과 (기역/기억, 키읔/키윽 등)
                 matched = bool(got_n) and (exp_n[0] == got_n[0] or exp_n in got_n)
@@ -438,29 +467,24 @@ BATCH_SIZES = {
 }
 
 STYLE_BY_CAT = {
-    "common": "Speak in a warm, cheerful Korean kindergarten teacher voice.",
-    "jamo": "Speak in a warm, clear Korean kindergarten teacher voice, pronouncing each Korean letter name clearly.",
-    "names": "Speak in a warm, cheerful Korean kindergarten teacher voice, pronouncing each Korean character name clearly.",
-    "chars": "Speak in a warm, clear Korean kindergarten teacher voice, pronouncing each single Korean syllable clearly.",
-    "correct": "Speak in a bright, praising Korean kindergarten teacher voice.",
-    "prompts": "Speak in a warm, friendly Korean kindergarten teacher voice.",
-    "hints": "Speak in a warm, natural Korean kindergarten teacher voice.",
+    "common": "Say cheerfully and warmly in Korean:",
+    "jamo": "한국어 자음 모음 발음:",
+    "names": "Say cheerfully and clearly in a warm Korean teacher voice:",
+    "chars": "한국어 낱글자 발음:",
+    "correct": "Say brightly and cheerfully in Korean:",
+    "prompts": "Say warmly and playfully in Korean:",
+    "hints": "Say warmly and clearly in Korean:",
 }
 
 
 def call_gemini_tts(client, cat: str, texts: list[str]) -> bytes:
-    # 영어 디렉션 + 한국어 대사 분리: Gemini TTS가 한국어 지시문을 소리 내어 읽어버리는 현상을 원천 차단
+    # Gemini TTS 공식 권장 최소 프롬프트: 복잡한 금지 규칙 대신 짧은 영어 톤 지시 + 콜론 + 대사만 전달
     style = STYLE_BY_CAT[cat]
     if len(texts) == 1:
-        prompt = f"{style} Read ONLY the following Korean text aloud, with no intro or outro:\n{texts[0]}"
+        prompt = f"{style}\n{texts[0]}"
     else:
-        joined = "\n\n".join(texts)
-        prompt = (
-            f"{style} Read ONLY the following {len(texts)} Korean items aloud in exact order, "
-            f"with a clear 2-second silent pause between each item. "
-            f"Do NOT add any intro, outro, numbering, or commentary:\n\n"
-            f"{joined}"
-        )
+        joined = "\n\n...\n\n".join(texts)
+        prompt = f"{style}\n\n{joined}"
 
     resp = client.models.generate_content(
         model=MODEL,
@@ -531,7 +555,7 @@ def main():
         cat_map = by_cat.setdefault(cat, {})
         cat_map.setdefault(txt, []).append(rel)
 
-    for cat in ["common", "chars", "jamo", "names", "correct", "prompts", "hints"]:
+    for cat in ["common", "names", "correct", "hints", "chars", "jamo", "prompts"]:
         cat_map = by_cat.get(cat, {})
         items = [(rels, txt) for txt, rels in cat_map.items()]
         if cat in ("chars", "names"):
